@@ -1,5 +1,5 @@
 import type { PluginContext, Router } from "@sharkord/plugin-sdk";
-import { spawnFFmpeg } from "./ffmpeg";
+import { H264_PROFILE_LEVEL_ID, spawnFFmpeg } from "./ffmpeg";
 import {
   cleanupChannel,
   getExistingStreamState,
@@ -21,6 +21,7 @@ type TStartOptions = {
   sourceUrl: string;
   title?: string;
   logoUrl?: string | null;
+  videoBitrate: string;
 };
 
 const runStream = async (
@@ -29,6 +30,7 @@ const runStream = async (
   state: TStreamState,
   channelId: number,
   sourceUrl: string,
+  videoBitrate: string,
 ): Promise<void> => {
   try {
     const { announcedAddress, ip } = ctx.voice.getListenInfo();
@@ -77,7 +79,7 @@ const runStream = async (
             clockRate: 90_000,
             parameters: {
               "packetization-mode": 1,
-              "profile-level-id": "42e01f",
+              "profile-level-id": H264_PROFILE_LEVEL_ID,
               "level-asymmetry-allowed": 1,
               "x-google-start-bitrate": 1000,
             },
@@ -128,8 +130,7 @@ const runStream = async (
       cleanupChannel(channelId);
     });
 
-    state.processes = await spawnFFmpeg({
-      channelId,
+    const ffmpeg = spawnFFmpeg({
       sourceUrl,
       videoPayloadType: VIDEO_PAYLOAD_TYPE,
       audioPayloadType: AUDIO_PAYLOAD_TYPE,
@@ -139,10 +140,21 @@ const runStream = async (
       videoRtpPort: state.videoTransport.tuple.localPort,
       audioRtpPort: state.audioTransport.tuple.localPort,
       packetSize: 1200,
-      log: (...messages: unknown[]) =>
-        ctx.logger.debug("[FFmpeg]", ...messages),
-      error: (...messages: unknown[]) =>
-        ctx.logger.error("[FFmpeg]", ...messages),
+      videoBitrate,
+      debug: (...messages: unknown[]) => ctx.logger.debug(...messages),
+      error: (...messages: unknown[]) => ctx.logger.error(...messages),
+    });
+
+    state.process = ffmpeg;
+
+    // a dead encoder used to leave the stream up with nothing flowing into it
+    ffmpeg.exited.then((code) => {
+      // a teardown kills it on purpose, and a restart replaces it: in both
+      // cases this process is no longer the channel's
+      if (getExistingStreamState(channelId)?.process !== ffmpeg) return;
+
+      ctx.logger.error(`FFmpeg exited with code ${code}`);
+      cleanupChannel(channelId, "The stream ended. Check the plugin logs.");
     });
 
     state.streamActive = true;
@@ -163,7 +175,7 @@ const runStream = async (
 
 const startStream = (
   ctx: PluginContext,
-  { channelId, sourceUrl, title, logoUrl }: TStartOptions,
+  { channelId, sourceUrl, title, logoUrl, videoBitrate }: TStartOptions,
 ): Promise<void> => {
   const existing = getExistingStreamState(channelId);
 
@@ -188,7 +200,7 @@ const startStream = (
   // the panel needs its stop button now, not when the warmup finishes
   publishStreamState(channelId);
 
-  return runStream(ctx, router, state, channelId, sourceUrl);
+  return runStream(ctx, router, state, channelId, sourceUrl, videoBitrate);
 };
 
 export { startStream };

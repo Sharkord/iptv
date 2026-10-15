@@ -74,6 +74,14 @@ const onLoad = async (ctx: TIptvContext) => {
       type: "secret",
       defaultValue: "",
     },
+    {
+      key: "videoBitrate",
+      name: "Video bitrate",
+      description:
+        "Target bitrate for the transcoded video, e.g. 2500k. Lower it if streams stutter on a limited uplink.",
+      type: "string",
+      defaultValue: "2500k",
+    },
   ] as const);
 
   const getPlaylistUrl = (): string =>
@@ -102,7 +110,11 @@ const onLoad = async (ctx: TIptvContext) => {
     voiceChannelId: number,
     options: { sourceUrl: string; title: string; logoUrl?: string | null },
   ): string => {
-    startStream(ctx, { channelId: voiceChannelId, ...options }).catch(
+    startStream(ctx, {
+      channelId: voiceChannelId,
+      videoBitrate: settings.get("videoBitrate"),
+      ...options,
+    }).catch(
       (error: unknown) => {
         ctx.logger.error("Failed to start the IPTV stream", error);
         // startStream has already torn its own half-built stream down

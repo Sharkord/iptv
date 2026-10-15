@@ -4,13 +4,11 @@ import type {
   Producer,
   TExternalStreamHandle,
 } from "@sharkord/plugin-sdk";
-import fs from "fs/promises";
 import type { StreamSnapshot } from "../contract";
-import { killFFmpegProcesses, type TProcessPair } from "./ffmpeg";
-import { getHlsDir } from "./paths";
+import { killFFmpeg, type TStreamProcess } from "./ffmpeg";
 
 type TStreamState = {
-  processes: TProcessPair;
+  process: TStreamProcess | null;
   streamActive: boolean;
   streamStarting: boolean;
   channelName: string | null;
@@ -44,7 +42,7 @@ const publishStreamState = (channelId: number, error?: string): void =>
   notify(channelId, error);
 
 const createDefaultState = (): TStreamState => ({
-  processes: {},
+  process: null,
   streamActive: false,
   streamStarting: false,
   channelName: null,
@@ -95,9 +93,9 @@ const cleanupChannel = (channelId: number, error?: string): boolean => {
   state.isCleaning = true;
 
   try {
-    killFFmpegProcesses(state.processes);
+    killFFmpeg(state.process);
 
-    state.processes = {};
+    state.process = null;
 
     try {
       state.streamHandle?.remove();
@@ -122,8 +120,6 @@ const cleanupChannel = (channelId: number, error?: string): boolean => {
     state.isCleaning = false;
     streamStates.delete(channelId);
   }
-
-  fs.rm(getHlsDir(channelId), { recursive: true, force: true }).catch(() => {});
 
   notify(channelId, error);
 

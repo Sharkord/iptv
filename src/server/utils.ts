@@ -1,12 +1,26 @@
 import fs from "fs/promises";
 
-const pipeStreamToLogger = async (
+/**
+ * FFmpeg rewrites its progress line with \r rather than \n, so a chunk reader
+ * emits half lines. Buffering to real line boundaries keeps the plugin log
+ * readable, and the periodic yield stops a chatty process starving the event
+ * loop the voice runtime shares.
+ */
+const readLines = async (
   stream: ReadableStream<Uint8Array>,
-  onLine: (text: string) => void,
-  onError: (error: unknown) => void,
+  onLine: (line: string) => void,
 ): Promise<void> => {
   const reader = stream.getReader();
   const decoder = new TextDecoder();
+
+  let buffer = "";
+  let reads = 0;
+
+  const flush = (text: string) => {
+    const line = text.trim();
+
+    if (line) onLine(line);
+  };
 
   try {
     while (true) {
@@ -14,10 +28,22 @@ const pipeStreamToLogger = async (
 
       if (done) break;
 
-      onLine(decoder.decode(value, { stream: true }).trim());
+      buffer += decoder.decode(value, { stream: true });
+
+      const lines = buffer.split(/\r\n|[\n\r]/);
+
+      buffer = lines.pop() ?? "";
+
+      for (const line of lines) flush(line);
+
+      if (++reads % 25 === 0) await new Promise<void>((r) => setTimeout(r, 0));
     }
-  } catch (error) {
-    onError(error);
+
+    flush(buffer);
+  } finally {
+    try {
+      reader.releaseLock();
+    } catch {}
   }
 };
 
@@ -34,4 +60,4 @@ const pathExists = async (targetPath: string): Promise<boolean> => {
 const getErrorMessage = (error: unknown): string =>
   error instanceof Error ? error.message : String(error);
 
-export { getErrorMessage, pathExists, pipeStreamToLogger };
+export { getErrorMessage, pathExists, readLines };

@@ -1,18 +1,34 @@
-import fs from "fs/promises";
-import path from "path";
-import { getFfmpegBinaryPath, getHlsDir } from "./paths";
-import { pipeStreamToLogger } from "./utils";
+import { spawn } from "node:child_process";
+import { Readable, type Writable } from "node:stream";
+import { getFfmpegBinaryPath } from "./paths";
+import { readLines } from "./utils";
 
-// a lot of vibes going on this file
-// i don't even know if this is efficient or the best way to do this, but it's kinda working
+/**
+ * The encoder level and the level the producer advertises in its SDP are one
+ * decision, so they live together. 1080p25 is 8160 macroblocks at 204000
+ * MB/s, far past level 3.1's 3600 and 108000: x264 warns and emits a stream
+ * that violates the level the browser negotiated its decoder for. 4.0 covers
+ * it (8192 MBs, 245760 MB/s).
+ */
+const H264_LEVEL = "4.0";
+const H264_PROFILE_LEVEL_ID = "42e028";
+
+/**
+ * How far the transcoder may run ahead of realtime. Providers deliver faster
+ * than realtime whenever they can, and what piles up here is what carries
+ * playback through their stalls.
+ *
+ * ponytail: a byte cap, about 45s at the default bitrate. Make it track the
+ * configured bitrate if someone runs this at much higher rates.
+ */
+const MAX_BUFFERED_BYTES = 16 * 1024 * 1024;
 
 type TLogger = {
-  log: (...messages: unknown[]) => void;
+  debug: (...messages: unknown[]) => void;
   error: (...messages: unknown[]) => void;
 };
 
 type TSpawnOptions = {
-  channelId: number;
   sourceUrl: string;
   videoPayloadType: number;
   audioPayloadType: number;
@@ -22,45 +38,100 @@ type TSpawnOptions = {
   videoRtpPort: number;
   audioRtpPort: number;
   packetSize: number;
+  /** the server's uplink decides this, so it is an admin setting */
+  videoBitrate: string;
 } & TLogger;
 
-type TProcessPair = {
-  hls?: ReturnType<typeof Bun.spawn>;
-  videoRtp?: ReturnType<typeof Bun.spawn> | null;
-  audioRtp?: ReturnType<typeof Bun.spawn> | null;
+type TStreamProcess = {
+  /** settles when the stream stops being sent, whichever stage ended it */
+  exited: Promise<number | null>;
+  kill: () => void;
 };
 
-const buildHlsArgs = (
-  sourceUrl: string,
-  hlsDir: string,
-  hlsPlaylist: string,
-): string[] => [
-  "-reconnect",
-  "1",
-  "-reconnect_streamed",
-  "1",
-  "-reconnect_on_network_error",
-  "1",
-  "-reconnect_delay_max",
-  "5",
-  "-timeout",
-  "10000000",
-  "-user_agent",
-  "Mozilla/5.0",
+/**
+ * Reconnect and user-agent are options of the http protocol, and ffmpeg exits
+ * fatally with "Option reconnect not found" when the input is not http. IPTV
+ * playlists do carry rtmp:// and rtsp:// entries, so they are opt in.
+ */
+const buildHttpInputArgs = (sourceUrl: string): string[] =>
+  /^https?:\/\//i.test(sourceUrl)
+    ? [
+        "-reconnect",
+        "1",
+        "-reconnect_streamed",
+        "1",
+        "-reconnect_on_network_error",
+        "1",
+        "-reconnect_delay_max",
+        "5",
+        "-timeout",
+        "10000000",
+        "-user_agent",
+        "Mozilla/5.0",
+      ]
+    : [];
+
+/**
+ * "2500k" -> "5000k". The VBV has to track whatever bitrate the admin set: a
+ * buffer fixed at six megabits is two seconds of slack at 2500k and six at
+ * 1000k, which is a different encoder entirely.
+ *
+ * An unparseable value is handed to ffmpeg as written, so the failure is its
+ * error message rather than a silently substituted bitrate.
+ */
+const scaleBitrate = (bitrate: string, factor: number): string => {
+  const match = /^(\d+(?:\.\d+)?)([kKmM]?)$/.exec(bitrate.trim());
+
+  if (!match) return bitrate;
+
+  return `${Math.round(Number(match[1]) * factor)}${match[2] ?? ""}`;
+};
+
+const rtpUrl = (host: string, port: number, packetSize: number): string =>
+  `rtp://${host}:${port}?pkt_size=${packetSize}`;
+
+// progress stats are rewritten several times a second and only pollute the
+// plugin log, which every line of is a write
+const QUIET = ["-hide_banner", "-nostats", "-loglevel", "level+warning"];
+
+/**
+ * Stage one: source to an MPEG-TS that is ordered by timestamp.
+ *
+ * Provider streams are not. Measured on one: audio sat on average 225ms
+ * behind the video of the same moment in the byte stream, wandering between
+ * -540ms and +56ms, and arrived in clumps. Anything that paces by read order,
+ * which is what -re does, then sends audio late and in bursts: the viewer gets
+ * sound behind the picture, drifting, and chopping as the audio jitter buffer
+ * alternates between starving and overflowing. Re-muxing puts every packet in
+ * timestamp order before anything is paced.
+ *
+ * Not paced itself: it runs ahead into the buffer between the two stages.
+ */
+const buildTranscodeArgs = (options: TSpawnOptions): string[] => [
+  ...QUIET,
+
+  ...buildHttpInputArgs(options.sourceUrl),
 
   "-fflags",
   "+genpts+discardcorrupt",
   "-err_detect",
   "ignore_err",
+  "-thread_queue_size",
+  "1024",
 
   "-i",
-  sourceUrl,
+  options.sourceUrl,
 
-  // deinterlace
+  "-max_muxing_queue_size",
+  "1024",
+
+  // video: H264 baseline, which every receiver can decode
+  "-map",
+  "0:v:0",
+  // send_frame, auto parity, and only for frames actually flagged interlaced:
+  // a progressive channel then skips deinterlacing altogether
   "-vf",
-  "yadif=1:-1:0",
-
-  // transcode to H264 baseline (done once here)
+  "yadif=0:-1:1",
   "-c:v",
   "libx264",
   "-preset",
@@ -70,26 +141,36 @@ const buildHlsArgs = (
   "-profile:v",
   "baseline",
   "-level",
-  "3.1",
+  H264_LEVEL,
   "-pix_fmt",
   "yuv420p",
-
-  // bitrate
   "-b:v",
-  "2500k",
+  options.videoBitrate,
+  // maxrate at the target rather than above it: a VBV allowed to spike is a
+  // ripple on any connection that cannot absorb the spike
   "-maxrate",
-  "3000k",
+  options.videoBitrate,
   "-bufsize",
-  "6000k",
-
+  scaleBitrate(options.videoBitrate, 2),
+  "-r",
+  "25",
+  // a keyframe every two seconds, so a viewer joining mid-stream can decode.
+  // nothing feeds picture-loss back to ffmpeg over a plain transport
   "-g",
+  "50",
+  "-keyint_min",
   "50",
   "-sc_threshold",
   "0",
-  "-r",
-  "25",
 
-  // audio -> opus
+  // audio: opus at the rate mediasoup expects
+  "-map",
+  "0:a:0",
+  // when the provider drops and reconnects, the video repeats frames across
+  // the hole but audio would just stop sending, and the player conceals the
+  // silence as chop. Filling the hole keeps audio packets flowing
+  "-af",
+  "aresample=async=1",
   "-c:a",
   "libopus",
   "-ar",
@@ -98,203 +179,236 @@ const buildHlsArgs = (
   "2",
   "-b:a",
   "128k",
+  "-application",
+  "audio",
 
-  // HLS output
-  "-f",
-  "hls",
-  "-hls_time",
-  "2",
-  "-hls_list_size",
-  "15",
-  "-hls_flags",
-  "delete_segments+append_list",
-  "-hls_segment_type",
-  "mpegts",
-  "-hls_segment_filename",
-  path.join(hlsDir, "segment_%03d.ts"),
-  "-start_number",
+  // the TS muxer otherwise holds audio back to fill larger PES packets, which
+  // reintroduces exactly the late, clumped audio this stage exists to remove
+  "-pes_payload_size",
   "0",
-
-  hlsPlaylist,
+  "-muxdelay",
+  "0",
+  "-muxpreload",
+  "0",
+  "-f",
+  "mpegts",
+  "pipe:1",
 ];
 
-const buildRtpArgs = (
-  hlsPlaylist: string,
-  kind: "video" | "audio",
-  payloadType: number,
-  ssrc: number,
-  host: string,
-  port: number,
-): string[] => {
-  const isVideo = kind === "video";
+/**
+ * Stage two: paces the ordered stream to realtime and splits it into the two
+ * RTP streams mediasoup ingests. Nothing is re-encoded here.
+ */
+const buildRtpArgs = (options: TSpawnOptions): string[] => [
+  ...QUIET,
 
-  return [
-    "-re",
-    "-stream_loop",
-    "-1",
+  // pace by the timestamps stage one put in order
+  "-re",
+  // -re otherwise sends its first half second at once, which the browser can
+  // only buffer and then spend a minute time-compressing away
+  "-readrate_initial_burst",
+  "0",
+  // the input is ours and its codecs are known, so skip most of the probing
+  "-analyzeduration",
+  "500000",
+  "-f",
+  "mpegts",
+  "-i",
+  "pipe:0",
 
-    "-i",
-    hlsPlaylist,
+  "-map",
+  "0:v:0",
+  "-c:v",
+  "copy",
+  "-payload_type",
+  String(options.videoPayloadType),
+  "-ssrc",
+  String(options.videoSsrc),
+  "-f",
+  "rtp",
+  rtpUrl(options.rtpHost, options.videoRtpPort, options.packetSize),
 
-    "-map",
-    isVideo ? "0:v:0" : "0:a:0",
-    isVideo ? "-an" : "-vn",
+  "-map",
+  "0:a:0",
+  "-c:a",
+  "copy",
+  "-payload_type",
+  String(options.audioPayloadType),
+  "-ssrc",
+  String(options.audioSsrc),
+  "-f",
+  "rtp",
+  rtpUrl(options.rtpHost, options.audioRtpPort, options.packetSize),
+];
 
-    // copy — already transcoded in the HLS stage
-    isVideo ? "-c:v" : "-c:a",
-    "copy",
-
-    "-payload_type",
-    payloadType.toString(),
-    "-ssrc",
-    ssrc.toString(),
-    "-f",
-    "rtp",
-    `rtp://${host}:${port}?pkt_size=1200`,
-  ];
-};
-
-const prepareHlsDir = async (hlsDir: string): Promise<void> => {
-  try {
-    const entries = await fs.readdir(hlsDir);
-
-    await Promise.all(
-      entries.map((file) => fs.unlink(path.join(hlsDir, file))),
-    );
-  } catch {
-    // Directory doesn't exist — create it
-    await fs.mkdir(hlsDir, { recursive: true });
-  }
-};
-
-const waitForHls = async (
-  playlistPath: string,
-  process: ReturnType<typeof Bun.spawn>,
-  minSegments = 4,
-  timeout = 30_000,
+/**
+ * Moves stage one's output into stage two, holding up to MAX_BUFFERED_BYTES
+ * that stage two has not taken yet. A plain pipe holds 64KB, which would
+ * throttle the transcoder to realtime and leave nothing banked for the next
+ * time the provider stalls.
+ *
+ * This runs inside the server process, so stage two dying must never escape
+ * as an error. That is why stage two is a node child process: its stdin
+ * reports a broken pipe as an "error" event, handled below, where Bun's own
+ * stdin piping surfaces EPIPE as a rejection nothing can catch.
+ */
+const pumpInto = async (
+  from: ReadableStream<Uint8Array>,
+  to: Writable,
 ): Promise<void> => {
-  const start = Date.now();
+  const queue: Uint8Array[] = [];
+  let queuedBytes = 0;
+  let ended = false;
+  let failed = false;
+  // held on an object so the callbacks set in one loop are visible to the other
+  const wake: { writer?: () => void; reader?: () => void } = {};
 
-  while (Date.now() - start < timeout) {
-    try {
-      const content = await fs.readFile(playlistPath, "utf8");
-      const segmentCount = (content.match(/\.ts/g) ?? []).length;
+  const stop = () => {
+    failed = true;
+    wake.reader?.();
+    wake.writer?.();
+  };
 
-      if (segmentCount >= minSegments) {
-        await Bun.sleep(2_000);
-        return;
+  to.on("error", stop);
+  to.on("close", stop);
+
+  const writer = (async () => {
+    while (!failed) {
+      const chunk = queue.shift();
+
+      if (!chunk) {
+        if (ended) break;
+
+        await new Promise<void>((resolve) => (wake.writer = resolve));
+        wake.writer = undefined;
+
+        continue;
       }
-    } catch {
-      // File doesn't exist yet — keep waiting
+
+      queuedBytes -= chunk.byteLength;
+      wake.reader?.();
+
+      // false means the pipe is full: wait for stage two to read, or to go away
+      if (!to.write(chunk)) {
+        await new Promise<void>((resolve) => {
+          const done = () => {
+            to.off("drain", done);
+            to.off("close", done);
+            resolve();
+          };
+
+          to.on("drain", done);
+          to.on("close", done);
+        });
+      }
     }
 
-    // polling the file alone waits out the full timeout when ffmpeg is already
-    // gone, which is every bad source url and every stop during the warmup
-    if (process.exitCode !== null) {
-      throw new Error(
-        `FFmpeg exited with code ${process.exitCode} before the HLS buffer was ready. Check the plugin logs.`,
-      );
-    }
+    if (!failed) to.end();
+  })();
 
-    await Bun.sleep(500);
+  const reader = from.getReader();
+
+  try {
+    while (!failed) {
+      const { done, value } = await reader.read();
+
+      if (done) break;
+
+      queue.push(value);
+      queuedBytes += value.byteLength;
+      wake.writer?.();
+
+      if (queuedBytes > MAX_BUFFERED_BYTES && !failed) {
+        await new Promise<void>((resolve) => (wake.reader = resolve));
+        wake.reader = undefined;
+      }
+    }
+  } catch {
+    // stage one was killed mid-read, which is how a stop looks from here
+  } finally {
+    ended = true;
+    wake.writer?.();
+
+    if (failed) await reader.cancel().catch(() => {});
   }
 
-  throw new Error("HLS playlist not created within timeout");
+  await writer;
 };
 
-const spawnWithLogging = (
-  cmd: string[],
+const logStderr = (
+  stream: ReadableStream<Uint8Array>,
   label: string,
-  logger: TLogger,
-): ReturnType<typeof Bun.spawn> => {
-  const proc = Bun.spawn({
-    cmd,
+  options: TLogger,
+): void => {
+  readLines(stream, (line) => {
+    if (/\[(error|fatal|panic)\]/.test(line)) {
+      options.error(label, line);
+
+      return;
+    }
+
+    options.debug(label, line);
+  }).catch((err: unknown) => options.error(`${label} stderr`, err));
+};
+
+const kill = (process: { kill: () => unknown }): void => {
+  try {
+    process.kill();
+  } catch {}
+};
+
+const spawnFFmpeg = (options: TSpawnOptions): TStreamProcess => {
+  const binaryPath = getFfmpegBinaryPath();
+  const transcodeArgs = buildTranscodeArgs(options);
+  const rtpArgs = buildRtpArgs(options);
+
+  options.debug("Starting FFmpeg transcode:", binaryPath, ...transcodeArgs);
+  options.debug("Starting FFmpeg RTP:", binaryPath, ...rtpArgs);
+
+  const transcode = Bun.spawn({
+    cmd: [binaryPath, ...transcodeArgs],
+    stdin: "ignore",
     stdout: "pipe",
     stderr: "pipe",
-    stdin: "ignore",
   });
 
-  pipeStreamToLogger(
-    proc.stdout,
-    (text) => logger.log(`[${label} stdout]`, text),
-    (err) => logger.error(`[${label} stdout error]`, err),
+  const rtp = spawn(binaryPath, rtpArgs, {
+    stdio: ["pipe", "ignore", "pipe"],
+  });
+
+  // an emitter with no error listener throws, and this is the server process
+  rtp.on("error", (err) => options.error("[FFmpeg RTP]", err));
+
+  logStderr(transcode.stderr, "[FFmpeg transcode]", options);
+  logStderr(
+    Readable.toWeb(rtp.stderr) as unknown as ReadableStream<Uint8Array>,
+    "[FFmpeg RTP]",
+    options,
   );
 
-  pipeStreamToLogger(
-    proc.stderr,
-    (text) => logger.log(`[${label} stderr]`, text),
-    (err) => logger.error(`[${label} stderr error]`, err),
-  );
+  void pumpInto(transcode.stdout, rtp.stdin);
 
-  return proc;
-};
-
-const spawnFFmpeg = async (options: TSpawnOptions): Promise<TProcessPair> => {
-  const binaryPath = getFfmpegBinaryPath();
-  const logger: TLogger = { log: options.log, error: options.error };
-
-  logger.log(`Binary path: ${binaryPath}`);
-
-  const hlsDir = getHlsDir(options.channelId);
-  const hlsPlaylist = path.join(hlsDir, "stream.m3u8");
-
-  await prepareHlsDir(hlsDir);
-
-  logger.log("Starting HLS buffer creation...");
-
-  const hlsArgs = buildHlsArgs(options.sourceUrl, hlsDir, hlsPlaylist);
-  const hlsProcess = spawnWithLogging([binaryPath, ...hlsArgs], "HLS", logger);
-
-  logger.log("Waiting for HLS playlist...");
-  await waitForHls(hlsPlaylist, hlsProcess, 4);
-  logger.log("HLS playlist ready with buffer!");
-
-  logger.log("Starting video RTP stream from HLS...");
-
-  const videoRtpArgs = buildRtpArgs(
-    hlsPlaylist,
-    "video",
-    options.videoPayloadType,
-    options.videoSsrc,
-    options.rtpHost,
-    options.videoRtpPort,
-  );
-
-  const videoRtpProcess = spawnWithLogging(
-    [binaryPath, ...videoRtpArgs],
-    "Video RTP",
-    logger,
-  );
-
-  logger.log("Starting audio RTP stream from HLS...");
-
-  const audioRtpArgs = buildRtpArgs(
-    hlsPlaylist,
-    "audio",
-    options.audioPayloadType,
-    options.audioSsrc,
-    options.rtpHost,
-    options.audioRtpPort,
-  );
-
-  const audioRtpProcess = spawnWithLogging(
-    [binaryPath, ...audioRtpArgs],
-    "Audio RTP",
-    logger,
-  );
+  // stage two is what feeds mediasoup, so the stream ends when it does. If the
+  // transcoder dies first, stage two drains the buffer and then follows it
+  const exited = new Promise<number | null>((resolve) => {
+    rtp.on("close", (code) => {
+      kill(transcode);
+      resolve(code);
+    });
+  });
 
   return {
-    hls: hlsProcess,
-    videoRtp: videoRtpProcess,
-    audioRtp: audioRtpProcess,
+    exited,
+    kill: () => {
+      kill(transcode);
+      kill(rtp);
+    },
   };
 };
 
-const killFFmpegProcesses = (processes: TProcessPair): void => {
-  processes.videoRtp?.kill();
-  processes.audioRtp?.kill();
-  processes.hls?.kill();
+const killFFmpeg = (process: TStreamProcess | null): void => {
+  process?.kill();
 };
 
-export { killFFmpegProcesses, spawnFFmpeg };
-export type { TProcessPair, TSpawnOptions };
+export { H264_PROFILE_LEVEL_ID, killFFmpeg, spawnFFmpeg };
+export type { TStreamProcess };

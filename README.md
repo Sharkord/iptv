@@ -18,6 +18,7 @@ The plugin will automatically download the required dependencies (ffmpeg) on fir
 ## Settings
 
 - `playlistUrl`: The URL of your `.m3u` playlist. Stored write-only, since provider URLs usually carry credentials.
+- `videoBitrate`: Target bitrate for the transcoded video, e.g. `2500k`. Lower it if streams stutter on a limited uplink.
 
 ## Channel browser
 
