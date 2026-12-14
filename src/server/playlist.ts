@@ -70,8 +70,11 @@ const loadPlaylist = async (
   if (isCached && !options.refresh) return cache.items;
   if (inFlight) return inFlight;
 
-  inFlight = (async () => {
-    const raw = await fetchPlaylist(url);
+  const request = fetchPlaylist(url).then((raw) => {
+    if (request !== inFlight) {
+      throw new Error("The playlist changed. Refresh to try again.");
+    }
+
     const items = parse(raw).items;
 
     if (items.length === 0) {
@@ -83,28 +86,30 @@ const loadPlaylist = async (
     cache.fuse = createPlaylistFuse(items);
 
     return items;
-  })();
+  });
+
+  inFlight = request;
 
   try {
-    return await inFlight;
+    return await request;
   } finally {
-    inFlight = null;
+    if (inFlight === request) inFlight = null;
   }
 };
 
 const invalidatePlaylist = (): void => {
+  inFlight = null;
   cache.url = "";
   cache.items = [];
   cache.fuse = null;
 };
 
-const toChannels = (items: PlaylistItem[]): IptvChannel[] =>
-  items.map((item, id) => ({
-    id,
-    name: item.name || item.tvg?.name || `Channel ${id + 1}`,
-    logo: item.tvg?.logo || null,
-    group: item.group?.title || null,
-  }));
+const toChannel = (item: PlaylistItem, id: number): IptvChannel => ({
+  id,
+  name: item.name || item.tvg?.name || `Channel ${id + 1}`,
+  logo: item.tvg?.logo || null,
+  group: item.group?.title || null,
+});
 
 const getChannelAt = (id: number): PlaylistItem | undefined => cache.items[id];
 
@@ -116,5 +121,5 @@ export {
   getChannelAt,
   invalidatePlaylist,
   loadPlaylist,
-  toChannels,
+  toChannel,
 };

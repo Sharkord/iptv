@@ -4,12 +4,23 @@ const CSS = `
 .iptv-panel { color: var(--foreground); font-size: 13px; display: flex; flex-direction: column; max-height: min(560px, 80vh); }
 .iptv-panel *, .iptv-panel *::before, .iptv-panel *::after { box-sizing: border-box; }
 
-.iptv-head { display: flex; align-items: center; gap: 8px; padding: 12px 14px 10px; }
+.iptv-head { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; padding: 12px 14px 10px; }
 .iptv-head-title { font-size: 12px; font-weight: 600; letter-spacing: 0.06em; text-transform: uppercase; color: var(--muted-foreground); }
 .iptv-head-count {
   margin-left: auto; display: flex; align-items: center; font-size: 11px;
   color: var(--muted-foreground); font-variant-numeric: tabular-nums;
 }
+
+.iptv-scan { display: flex; align-items: center; flex-wrap: wrap; gap: 6px; padding: 0 14px 10px; font-size: 12px; color: var(--muted-foreground); }
+.iptv-scan span { margin-right: auto; font-variant-numeric: tabular-nums; }
+
+.iptv-badge { display: flex; align-items: center; gap: 5px; font-size: 10px; line-height: 1.3; margin-top: auto; color: var(--muted-foreground); }
+.iptv-badge[data-mode]::before { content: ""; width: 6px; height: 6px; border-radius: 50%; background: currentColor; flex-shrink: 0; }
+.iptv-badge[data-mode="direct"]::before { background: #16b981; }
+.iptv-badge[data-mode="audio"]::before { background: #eab308; }
+.iptv-badge[data-mode="video"]::before { background: #f97316; }
+.iptv-badge[data-mode="both"]::before { background: #ef4444; }
+.iptv-badge[data-mode="failed"]::before { background: transparent; border: 1px solid currentColor; }
 
 .iptv-onair {
   display: grid; grid-template-columns: 44px 1fr auto; gap: 10px; align-items: center;
@@ -20,6 +31,7 @@ const CSS = `
 .iptv-onair-art img { width: 100%; height: 100%; object-fit: contain; }
 .iptv-onair-label { display: flex; align-items: center; gap: 6px; font-size: 10px; font-weight: 700; letter-spacing: 0.1em; text-transform: uppercase; color: var(--muted-foreground); }
 .iptv-onair-name { margin-top: 2px; font-size: 13px; font-weight: 600; overflow-wrap: anywhere; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; }
+.iptv-track-status { display: flex; flex-wrap: wrap; gap: 2px 12px; margin-top: 3px; font-size: 11px; color: var(--muted-foreground); }
 .iptv-live { width: 7px; height: 7px; border-radius: 50%; background: var(--destructive); animation: iptv-pulse 1.8s ease-in-out infinite; }
 @keyframes iptv-pulse { 0%, 100% { opacity: 1; } 50% { opacity: 0.3; } }
 
@@ -45,10 +57,16 @@ const CSS = `
   cursor: pointer; transition: border-color 0.15s ease, transform 0.1s ease;
   /* the whole playlist is in the DOM, so the browser is told to skip laying out
      and painting the tiles that are scrolled out of view */
-  content-visibility: auto; contain-intrinsic-size: auto 132px;
+  content-visibility: auto; contain-intrinsic-size: auto 152px;
 }
 .iptv-tile:hover:not(:disabled) { border-color: var(--ring); transform: translateY(-1px); }
 .iptv-tile:disabled { opacity: 0.5; cursor: not-allowed; }
+.iptv-tile[aria-busy="true"] {
+  border-color: var(--primary);
+  box-shadow: inset 0 0 0 1px var(--primary);
+  background: color-mix(in srgb, var(--primary) 8%, var(--card));
+}
+.iptv-scanning { color: var(--primary); font-weight: 600; }
 .iptv-tile-on { border-color: var(--destructive); }
 
 .iptv-thumb {
@@ -62,7 +80,7 @@ const CSS = `
 .iptv-note { padding: 0 14px 12px; font-size: 12px; color: var(--muted-foreground); overflow-wrap: anywhere; }
 .iptv-note-error { color: var(--destructive); }
 
-.iptv-dot { position: absolute; right: 6px; top: 6px; width: 7px; height: 7px; border-radius: 50%; background: var(--destructive); animation: iptv-pulse 1.8s ease-in-out infinite; }
+.iptv-dot { position: absolute; right: -4px; top: -4px; width: 7px; height: 7px; border-radius: 50%; background: var(--destructive); animation: iptv-pulse 1.8s ease-in-out infinite; }
 
 @media (prefers-reduced-motion: reduce) {
   .iptv-panel *, .iptv-live, .iptv-dot { animation-duration: 0.01ms !important; transition-duration: 0.01ms !important; }

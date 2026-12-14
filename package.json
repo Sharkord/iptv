@@ -1,6 +1,6 @@
 {
   "name": "iptv",
-  "version": "0.0.3",
+  "version": "0.0.4",
   "module": "src/server/index.ts",
   "type": "module",
   "scripts": {
@@ -19,6 +19,7 @@
   },
   "dependencies": {
     "fuse.js": "^7.1.0",
+    "h264-profile-level-id": "^2.3.3",
     "iptv-playlist-parser": "^0.15.2"
   }
 }

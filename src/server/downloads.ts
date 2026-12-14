@@ -1,7 +1,12 @@
 import type { PluginContext } from "@sharkord/plugin-sdk";
 import fs from "fs/promises";
 import path from "path";
-import { getBinDir, getDownloadDir, getFfmpegBinaryPath } from "./paths";
+import {
+  getBinDir,
+  getDownloadDir,
+  getFfmpegBinaryPath,
+  getFfprobeBinaryPath,
+} from "./paths";
 import { pathExists } from "./utils";
 
 type TDownloadLogger = Pick<PluginContext["logger"], "log" | "error">;
@@ -240,6 +245,47 @@ const downloadFFmpeg = async (logger: TDownloadLogger) => {
   logger.log(`FFmpeg downloaded successfully to ${binaryPath}`);
 };
 
+// The plugin-binaries archives only contain FFmpeg. Pin the standalone
+// FFprobe release and verify it before moving it into the executable path.
+const probeHashes: Record<string, string> = {
+  "linux-x64":
+    "+kEcZ7QrBLuE/PBjZPl+i0iXNpf5WmOGB2n9vXy9HIRBjHsPTR6FFtcflogWM5yDG0zCqllRLa32B4adyqHxow==",
+  "linux-arm64":
+    "v+cUubUAA/2YakNgtXlWdoHsQulGLiFvlUKxptRprVlfxAEht84RBEN56ATNjhLbVe+SOzFc3t+el7Gu9Orcog==",
+  "win32-x64":
+    "PhOZMBuj+Wb3OdSyfatBN8iObu0/q7yCzD4DUOa0TOUEedGBH9HTfRjIErBVYs/yuwHrCJVnJ0JgMG48vrvimw==",
+};
+
+const downloadFFprobe = async (logger: TDownloadLogger) => {
+  const arch = `${process.platform}-${process.arch}`;
+  const hash = probeHashes[arch];
+
+  if (!hash) throw new Error(`No FFprobe build available for ${arch}`);
+
+  const name = `ffprobe-${arch}`;
+  const url = `https://registry.npmjs.org/@generativenoise/${name}/-/${name}-9.1.0.tgz`;
+
+  const target = getFfprobeBinaryPath();
+  const archive = path.join(getDownloadDir(), "ffprobe.tgz");
+  const dir = path.join(getDownloadDir(), "ffprobe");
+
+  await ensureBinaryTargetPath(target, logger);
+  await downloadFile(url, archive, logger);
+
+  const digest = new Bun.CryptoHasher("sha512")
+    .update(await Bun.file(archive).bytes())
+    .digest("base64");
+
+  if (digest !== hash) throw new Error("FFprobe checksum mismatch");
+
+  await extractArchive(archive, dir, logger);
+
+  const binary = path.join(dir, "package", "bin", path.basename(target));
+
+  await makeExecutable(binary);
+  await fs.rename(binary, target);
+};
+
 const ensureBinary = async (
   binaryPath: string,
   download: (logger: TDownloadLogger) => Promise<void>,
@@ -259,15 +305,17 @@ const ensureBinary = async (
 };
 
 const areRequiredBinariesPresent = async (): Promise<boolean> => {
-  const ffmpegExists = await pathExists(getFfmpegBinaryPath());
-
-  return ffmpegExists;
+  return (
+    (await Bun.file(getFfmpegBinaryPath()).exists()) &&
+    (await Bun.file(getFfprobeBinaryPath()).exists())
+  );
 };
 
 const ensureRequiredBinaries = async (logger: TDownloadLogger) => {
   logger.log("Ensuring required binaries are available");
 
   await ensureBinary(getFfmpegBinaryPath(), downloadFFmpeg, logger);
+  await ensureBinary(getFfprobeBinaryPath(), downloadFFprobe, logger);
 
   try {
     logger.log(`Cleaning temporary download directory ${getDownloadDir()}`);

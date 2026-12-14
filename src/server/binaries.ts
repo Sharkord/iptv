@@ -36,7 +36,7 @@ const assertBinariesReady = async (): Promise<void> => {
   }
 
   throw new Error(
-    "FFmpeg is still downloading. Follow it in the plugin logs and try again in a moment.",
+    "FFmpeg and FFprobe are still being prepared. Follow it in the plugin logs and try again in a moment.",
   );
 };
 

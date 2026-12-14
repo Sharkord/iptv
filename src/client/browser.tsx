@@ -2,6 +2,7 @@ import {
   Alert,
   AlertDescription,
   Button,
+  iconButtonVariants,
   Input,
   Popover,
   PopoverContent,
@@ -60,9 +61,27 @@ const Tv = (props: React.SVGProps<SVGSVGElement>) => (
 // a sentinel of its own
 const ALL_GROUPS = "__all";
 
+const scanLabels = {
+  running: "Scanning",
+  paused: "Paused",
+  waiting: "Paused during playback",
+  done: "Scan complete",
+  error: "Scan failed",
+};
+
+const badgeLabels = {
+  direct: "Passthrough",
+  audio: "Encode audio",
+  video: "Encode video",
+  both: "Encode both",
+  failed: "Probe failed",
+  unknown: "Not scanned",
+};
+
 type ChannelTileProps = {
   channel: IptvChannel;
   isOnAir: boolean;
+  isScanning: boolean;
   disabled: boolean;
   onPlay: (id: number) => void;
 };
@@ -72,17 +91,26 @@ type ChannelTileProps = {
 // ponytail: memo plus content-visibility carries a few thousand tiles; past
 // that the DOM node count itself is the cost and it wants real virtualisation
 const ChannelTile = memo(
-  ({ channel, isOnAir, disabled, onPlay }: ChannelTileProps) => {
+  ({ channel, isOnAir, isScanning, disabled, onPlay }: ChannelTileProps) => {
     // playlist logos rot constantly, so a broken one falls back rather than
     // leaving the browser's own broken-image glyph in the grid
     const [logoFailed, setLogoFailed] = useState(false);
+
+    const mode = channel.compatibility?.mode ?? "unknown";
     const showLogo = channel.logo !== null && !logoFailed;
 
     return (
       <button
         type="button"
         className={isOnAir ? "iptv-tile iptv-tile-on" : "iptv-tile"}
-        title={channel.name}
+        aria-busy={isScanning}
+        title={[
+          channel.name,
+          isScanning ? "Scanning…" : badgeLabels[mode],
+          channel.compatibility?.details,
+        ]
+          .filter(Boolean)
+          .join("\n")}
         disabled={disabled}
         onClick={() => onPlay(channel.id)}
       >
@@ -103,6 +131,17 @@ const ChannelTile = memo(
         {channel.group ? (
           <span className="iptv-tile-group">{channel.group}</span>
         ) : null}
+
+        {isScanning ? (
+          <span className="iptv-badge iptv-scanning">
+            <Spinner size="xxs" />
+            Scanning…
+          </span>
+        ) : (
+          <span className="iptv-badge" data-mode={mode}>
+            {badgeLabels[mode]}
+          </span>
+        )}
       </button>
     );
   },
@@ -114,6 +153,10 @@ type PanelProps = {
 
 const ChannelBrowser = ({ controller }: PanelProps) => {
   const {
+    canScan,
+    scan,
+    scanBusy,
+    controlScan,
     canBrowse,
     canPlay,
     canStop,
@@ -128,8 +171,10 @@ const ChannelBrowser = ({ controller }: PanelProps) => {
     stop,
     stream,
   } = controller;
+
   const [query, setQuery] = useState("");
   const [group, setGroup] = useState(ALL_GROUPS);
+
   // typing stays responsive while the filter runs over the whole playlist
   const deferredQuery = useDeferredValue(query);
 
@@ -153,6 +198,9 @@ const ChannelBrowser = ({ controller }: PanelProps) => {
     );
   }, [channels, deferredQuery, group]);
 
+  const scanning =
+    scan && ["running", "paused", "waiting"].includes(scan.phase);
+
   const isStarting = stream.streamStarting;
   const isOnAir = stream.streamActive || isStarting;
   const canStartNow = canPlay && !isBusy && !isDisconnected && !isOnAir;
@@ -175,17 +223,77 @@ const ChannelBrowser = ({ controller }: PanelProps) => {
             `${matches.length} of ${channels.length}`
           )}
         </span>
+
+        {canScan && !scanning && (
+          <>
+            {channels.some((channel) => channel.compatibility) && (
+              <Button
+                size="sm"
+                variant="ghost"
+                disabled={scanBusy || isLoading}
+                onClick={() => controlScan("rescan")}
+                title="Check the whole playlist again, including saved results"
+              >
+                Rescan all
+              </Button>
+            )}
+
+            <Button
+              size="sm"
+              variant="outline"
+              disabled={scanBusy || isLoading || !channels.length}
+              onClick={() => controlScan("start")}
+              title="Check missing or expired results while IPTV is idle"
+            >
+              Scan channels
+            </Button>
+          </>
+        )}
         <Button
           variant="ghost"
           size="icon-sm"
           title="Reload the playlist"
           aria-label="Reload the playlist"
-          disabled={isLoading || !canBrowse}
+          disabled={isLoading || !canBrowse || !!scanning}
           onClick={refresh}
         >
           <RotateCw />
         </Button>
       </div>
+
+      {scan && scan.phase !== "idle" && (
+        <div className="iptv-scan">
+          <span role="status">
+            {scanLabels[scan.phase]}
+            {" · "}
+            {scan.completed} / {scan.total}
+          </span>
+
+          {scanning && canScan && (
+            <>
+              <Button
+                size="sm"
+                variant="outline"
+                disabled={scanBusy}
+                onClick={() =>
+                  controlScan(scan.phase === "paused" ? "resume" : "pause")
+                }
+              >
+                {scan.phase === "paused" ? "Resume" : "Pause"}
+              </Button>
+
+              <Button
+                size="sm"
+                variant="ghost"
+                disabled={scanBusy}
+                onClick={() => controlScan("cancel")}
+              >
+                Cancel
+              </Button>
+            </>
+          )}
+        </div>
+      )}
 
       {isOnAir ? (
         <div className="iptv-onair">
@@ -205,6 +313,16 @@ const ChannelBrowser = ({ controller }: PanelProps) => {
             <span className="iptv-onair-name">
               {stream.channelName ?? "IPTV"}
             </span>
+            {stream.tracks && (
+              <span className="iptv-track-status">
+                <span>
+                  Video {stream.tracks.copyVideo ? "passthrough" : "re-encoded"}
+                </span>
+                <span>
+                  Audio {stream.tracks.copyAudio ? "passthrough" : "re-encoded"}
+                </span>
+              </span>
+            )}
           </span>
 
           <Button
@@ -262,6 +380,7 @@ const ChannelBrowser = ({ controller }: PanelProps) => {
             <ChannelTile
               key={channel.id}
               channel={channel}
+              isScanning={scan?.activeIds?.includes(channel.id) ?? false}
               isOnAir={isOnAir && stream.channelName === channel.name}
               disabled={!canStartNow}
               onPlay={play}
@@ -285,7 +404,7 @@ const ChannelBrowser = ({ controller }: PanelProps) => {
 
 const ChannelBrowserPopover = memo(() => {
   const [open, setOpen] = useState(false);
-  const controller = useIptv();
+  const controller = useIptv(open);
 
   // every action the panel offers is scoped to the caller's own voice channel,
   // so outside one there is nothing for the trigger to open
@@ -294,17 +413,16 @@ const ChannelBrowserPopover = memo(() => {
   return (
     <Popover open={open} onOpenChange={setOpen}>
       <PopoverTrigger asChild>
-        <Button
-          variant="ghost"
-          size="icon"
+        <button
+          type="button"
+          className={iconButtonVariants({ variant: "ghost", size: "sm" })}
           aria-label="IPTV channels"
-          style={{ position: "relative" }}
         >
           <Tv />
           {controller.stream.streamActive ? (
             <span className="iptv-dot" />
           ) : null}
-        </Button>
+        </button>
       </PopoverTrigger>
 
       <PopoverContent align="end" style={panelStyle}>

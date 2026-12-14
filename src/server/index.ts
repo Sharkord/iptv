@@ -4,6 +4,10 @@ import {
   type PluginContext,
   type UnloadPluginContext,
 } from "@sharkord/plugin-sdk";
+import { join } from "node:path";
+import { ChannelScanner, describe } from "./scanner";
+import { prepareCertificates } from "./certificates";
+import { routerProfiles } from "./codecs";
 import type { PlaylistItem } from "iptv-playlist-parser";
 import type { TSharkord } from "../contract";
 import { assertBinariesReady, startBinaryBootstrap } from "./binaries";
@@ -12,7 +16,7 @@ import {
   getChannelAt,
   invalidatePlaylist,
   loadPlaylist,
-  toChannels,
+  toChannel,
 } from "./playlist";
 import { setDataDir } from "./paths";
 import {
@@ -22,6 +26,7 @@ import {
   getStreamSnapshot,
   publishStreamState,
   setStreamNotifier,
+  streamStates,
 } from "./stream-state";
 import { startStream } from "./streaming";
 import { getErrorMessage } from "./utils";
@@ -57,8 +62,12 @@ const requireVoiceChannelId = (
   return channelId;
 };
 
+let activeScanner: ChannelScanner | undefined;
+
 const onLoad = async (ctx: TIptvContext) => {
   setDataDir(ctx.dataPath);
+  await prepareCertificates(ctx.dataPath);
+
   startBinaryBootstrap(ctx.logger);
 
   ctx.logger.log("IPTV plugin loaded");
@@ -78,7 +87,7 @@ const onLoad = async (ctx: TIptvContext) => {
       key: "videoBitrate",
       name: "Video bitrate",
       description:
-        "Target bitrate for the transcoded video, e.g. 2500k. Lower it if streams stutter on a limited uplink.",
+        "Target bitrate when converting video to H.264, e.g. 2500k. Copied video keeps its original bitrate.",
       type: "string",
       defaultValue: "2500k",
     },
@@ -87,7 +96,46 @@ const onLoad = async (ctx: TIptvContext) => {
   const getPlaylistUrl = (): string =>
     String(settings.get(PLAYLIST_SETTING) ?? "");
 
+  // Only announce that results changed. Channel metadata stays behind
+  // getChannels permissions, and a normal update fetches just one tile.
+  let listed: PlaylistItem[] | undefined;
+  let cursor = crypto.randomUUID();
+  let previous: string | undefined;
+  let changedIds: number[] = [];
+  const idsByUrl = new Map<string, number[]>();
+
+  const scanner = new ChannelScanner(
+    join(ctx.dataPath, "probes.sqlite"),
+    (url, failure, playbackTitle) => {
+      if (url) {
+        previous = cursor;
+        cursor = crypto.randomUUID();
+        changedIds = idsByUrl.get(url) ?? [];
+
+        if (failure) {
+          const id = changedIds[0];
+          const item = id !== undefined ? listed?.[id] : undefined;
+          const name = playbackTitle || item?.name || item?.tvg?.name;
+
+          const label =
+            name && !name.includes("://")
+              ? name.replace(/[\r\n]/g, " ").slice(0, 120)
+              : "IPTV";
+
+          ctx.logger.error(`Probe failed · ${label} · ${failure}`);
+        }
+      }
+
+      ctx.push.toAll({ scanChanged: true });
+    },
+    (error) => ctx.logger.error("IPTV scan error", error),
+  );
+
+  activeScanner = scanner;
+
   setStreamNotifier((channelId, error) => {
+    scanner.setPlaying(streamStates.size > 0);
+
     ctx.push.toAll({
       channelId,
       stream: getStreamSnapshot(channelId),
@@ -103,6 +151,12 @@ const onLoad = async (ctx: TIptvContext) => {
     if (key !== PLAYLIST_SETTING) return;
 
     invalidatePlaylist();
+
+    listed = undefined;
+    idsByUrl.clear();
+
+    scanner.control("cancel");
+
     ctx.logger.log("Playlist URL changed, cached channels dropped");
   });
 
@@ -110,17 +164,15 @@ const onLoad = async (ctx: TIptvContext) => {
     voiceChannelId: number,
     options: { sourceUrl: string; title: string; logoUrl?: string | null },
   ): string => {
-    startStream(ctx, {
+    startStream(ctx, scanner, {
       channelId: voiceChannelId,
       videoBitrate: settings.get("videoBitrate"),
       ...options,
-    }).catch(
-      (error: unknown) => {
-        ctx.logger.error("Failed to start the IPTV stream", error);
-        // startStream has already torn its own half-built stream down
-        publishStreamState(voiceChannelId, getErrorMessage(error));
-      },
-    );
+    }).catch((error: unknown) => {
+      ctx.logger.error("Failed to start the IPTV stream", error);
+      // startStream has already torn its own half-built stream down
+      publishStreamState(voiceChannelId, getErrorMessage(error));
+    });
 
     return options.title;
   };
@@ -139,16 +191,96 @@ const onLoad = async (ctx: TIptvContext) => {
     name: "getChannels",
     description: "Lists the channels in the configured playlist",
     requires: Permission.MANAGE_PLUGINS,
-    executes: async (_invoker, payload) => {
+    executes: async (invoker, payload) => {
       try {
         const items = await loadPlaylist(getPlaylistUrl(), {
           refresh: payload?.refresh,
         });
 
-        return { channels: toChannels(items), error: null };
+        if (items !== listed) {
+          if (listed) scanner.control("cancel");
+
+          listed = items;
+          previous = undefined;
+          cursor = crypto.randomUUID();
+          idsByUrl.clear();
+
+          items.forEach((item, id) => {
+            const ids = idsByUrl.get(item.url);
+
+            if (ids) {
+              ids.push(id);
+            } else {
+              idsByUrl.set(item.url, [id]);
+            }
+          });
+        }
+
+        const profiles = invoker.currentVoiceChannelId
+          ? routerProfiles(ctx.voice.getRouter(invoker.currentVoiceChannelId))
+          : [];
+
+        const channel = (item: PlaylistItem, id: number) => {
+          const result = toChannel(item, id);
+          const streams = scanner.lookup(item.url);
+
+          if (streams !== undefined) {
+            result.compatibility = describe(
+              streams,
+              profiles,
+              streams === null ? scanner.failureFor(item.url) : undefined,
+            );
+          }
+
+          return result;
+        };
+
+        const incremental =
+          !!payload?.cursor &&
+          (payload.cursor === cursor || payload.cursor === previous);
+
+        const channels = incremental
+          ? payload.cursor === cursor
+            ? []
+            : changedIds.map((id) => channel(items[id]!, id))
+          : items.map(channel);
+
+        // The queue skips cached entries and deduplicates URLs, so its
+        // progress counter isn't a playlist index.
+        const activeUrl = scanner.activeUrl;
+        const activeIds = activeUrl ? idsByUrl.get(activeUrl) : undefined;
+
+        return {
+          channels,
+          incremental,
+          cursor,
+          scan: { ...scanner.status, activeIds },
+          error: null,
+        };
       } catch (error) {
         return { channels: [], error: getErrorMessage(error) };
       }
+    },
+  });
+
+  ctx.actions.register({
+    name: "scanChannels",
+    description:
+      "Start, pause, resume or cancel the optional IPTV compatibility scan",
+    requires: Permission.MANAGE_PLUGINS,
+    executes: async (_invoker, { command }) => {
+      if (command === "start" || command === "rescan") {
+        await assertBinariesReady();
+
+        const items = await loadPlaylist(getPlaylistUrl());
+
+        return scanner.control(
+          command,
+          items.map((item) => item.url),
+        );
+      }
+
+      return scanner.control(command);
     },
   });
 
@@ -308,6 +440,9 @@ const onLoad = async (ctx: TIptvContext) => {
 
 const onUnload = (ctx: UnloadPluginContext) => {
   setStreamNotifier(() => {});
+
+  activeScanner?.close();
+  activeScanner = undefined;
 
   cleanupAll();
   invalidatePlaylist();

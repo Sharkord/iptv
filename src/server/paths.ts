@@ -18,4 +18,16 @@ const getFfmpegBinaryPath = (): string =>
     process.platform === "win32" ? "ffmpeg.exe" : "ffmpeg",
   );
 
-export { getBinDir, getDownloadDir, getFfmpegBinaryPath, setDataDir };
+const getFfprobeBinaryPath = (): string =>
+  path.join(
+    getBinDir(),
+    process.platform === "win32" ? "ffprobe.exe" : "ffprobe",
+  );
+
+export {
+  getFfprobeBinaryPath,
+  getBinDir,
+  getDownloadDir,
+  getFfmpegBinaryPath,
+  setDataDir,
+};

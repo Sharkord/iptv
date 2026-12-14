@@ -1,11 +1,12 @@
 import type { PluginContext, Router } from "@sharkord/plugin-sdk";
-import { H264_PROFILE_LEVEL_ID, spawnFFmpeg } from "./ffmpeg";
+import type { ChannelScanner } from "./scanner";
+import { probeTracks, selectTracks, routerProfiles } from "./codecs";
+import { spawnFFmpeg } from "./ffmpeg";
 import {
   cleanupChannel,
   getExistingStreamState,
   getStreamState,
   publishStreamState,
-  streamStates,
   type TStreamState,
 } from "./stream-state";
 
@@ -26,23 +27,69 @@ type TStartOptions = {
 
 const runStream = async (
   ctx: PluginContext,
+  scanner: ChannelScanner,
   router: Router,
   state: TStreamState,
   channelId: number,
   sourceUrl: string,
   videoBitrate: string,
 ): Promise<void> => {
+  const current = () => getExistingStreamState(channelId) === state;
+
   try {
     const { announcedAddress, ip } = ctx.voice.getListenInfo();
 
     ctx.logger.debug("Listen info:", { announcedAddress, ip });
 
-    router.once("@close", () => {
+    const onRouterClose = () => {
       ctx.logger.log("Router closed, cleaning up channel", channelId);
       cleanupChannel(channelId);
-    });
+    };
+
+    router.once("@close", onRouterClose);
+    state.detachRouter = () => router.off("@close", onRouterClose);
+
+    await scanner.waitForStop();
+
+    if (!current()) return;
+
+    let streams = scanner.lookup(sourceUrl);
+
+    // Negative results only throttle bulk scans. Always retry on explicit play.
+    if (!streams) {
+      const probe = probeTracks(sourceUrl);
+
+      state.process = probe;
+
+      const result = await probe.result;
+
+      if (!current()) return;
+
+      state.process = null;
+
+      streams = result.streams;
+
+      scanner.save(sourceUrl, result, state.channelName ?? "IPTV");
+    }
+
+    const plan = selectTracks(streams ?? [], routerProfiles(router));
 
     state.videoTransport = await router.createPlainTransport({
+      listenInfo: {
+        ip,
+        protocol: "udp",
+        announcedAddress,
+        // A single keyframe can arrive as hundreds of UDP packets in one burst.
+        recvBufferSize: 4 * 1024 * 1024,
+      },
+      rtcpMux: false,
+      comedia: true,
+      enableSrtp: false,
+    });
+
+    if (!current()) return state.videoTransport.close();
+
+    state.audioTransport = await router.createPlainTransport({
       listenInfo: {
         ip,
         protocol: "udp",
@@ -53,15 +100,7 @@ const runStream = async (
       enableSrtp: false,
     });
 
-    state.audioTransport = await router.createPlainTransport({
-      listenIp: {
-        ip,
-        announcedIp: announcedAddress,
-      },
-      rtcpMux: true,
-      comedia: true,
-      enableSrtp: false,
-    });
+    if (!current()) return state.audioTransport.close();
 
     ctx.logger.debug(
       "RTP ingest ports",
@@ -79,7 +118,7 @@ const runStream = async (
             clockRate: 90_000,
             parameters: {
               "packetization-mode": 1,
-              "profile-level-id": H264_PROFILE_LEVEL_ID,
+              "profile-level-id": plan.profileLevelId,
               "level-asymmetry-allowed": 1,
               "x-google-start-bitrate": 1000,
             },
@@ -89,6 +128,8 @@ const runStream = async (
         encodings: [{ ssrc: VIDEO_SSRC }],
       },
     });
+
+    if (!current()) return state.videoProducer.close();
 
     state.audioProducer = await state.audioTransport.produce({
       kind: "audio",
@@ -106,6 +147,8 @@ const runStream = async (
         encodings: [{ ssrc: AUDIO_SSRC }],
       },
     });
+
+    if (!current()) return state.audioProducer.close();
 
     state.streamHandle = ctx.voice.createStream({
       key: "stream",
@@ -130,20 +173,34 @@ const runStream = async (
       cleanupChannel(channelId);
     });
 
-    const ffmpeg = spawnFFmpeg({
-      sourceUrl,
-      videoPayloadType: VIDEO_PAYLOAD_TYPE,
-      audioPayloadType: AUDIO_PAYLOAD_TYPE,
-      videoSsrc: VIDEO_SSRC,
-      audioSsrc: AUDIO_SSRC,
-      rtpHost: ip,
-      videoRtpPort: state.videoTransport.tuple.localPort,
-      audioRtpPort: state.audioTransport.tuple.localPort,
-      packetSize: 1200,
-      videoBitrate,
-      debug: (...messages: unknown[]) => ctx.logger.debug(...messages),
-      error: (...messages: unknown[]) => ctx.logger.error(...messages),
-    });
+    // FFmpeg uses separate RTCP sockets. The router allocates the ports
+    // independently, so the usual RTP port + 1 assumption loses sender reports.
+    const videoRtcpPort = state.videoTransport.rtcpTuple?.localPort;
+    const audioRtcpPort = state.audioTransport.rtcpTuple?.localPort;
+
+    if (!videoRtcpPort || !audioRtcpPort) {
+      throw new Error("Missing RTCP ports for IPTV playback.");
+    }
+
+    const ffmpeg = spawnFFmpeg(
+      {
+        sourceUrl,
+        videoPayloadType: VIDEO_PAYLOAD_TYPE,
+        audioPayloadType: AUDIO_PAYLOAD_TYPE,
+        videoSsrc: VIDEO_SSRC,
+        audioSsrc: AUDIO_SSRC,
+        rtpHost: ip,
+        videoRtpPort: state.videoTransport.tuple.localPort,
+        audioRtpPort: state.audioTransport.tuple.localPort,
+        videoRtcpPort,
+        audioRtcpPort,
+        packetSize: 1200,
+        videoBitrate,
+        debug: (...messages: unknown[]) => ctx.logger.debug(...messages),
+        error: (...messages: unknown[]) => ctx.logger.error(...messages),
+      },
+      plan,
+    );
 
     state.process = ffmpeg;
 
@@ -157,16 +214,15 @@ const runStream = async (
       cleanupChannel(channelId, "The stream ended. Check the plugin logs.");
     });
 
+    state.tracks = { copyVideo: plan.copyVideo, copyAudio: plan.copyAudio };
     state.streamActive = true;
   } catch (error) {
-    if (cleanupChannel(channelId)) throw error;
+    if (current() && cleanupChannel(channelId)) throw error;
 
     ctx.logger.debug("Start aborted for channel", channelId);
   } finally {
-    const currentState = streamStates.get(channelId);
-
-    if (currentState) {
-      currentState.streamStarting = false;
+    if (current()) {
+      state.streamStarting = false;
 
       publishStreamState(channelId);
     }
@@ -175,6 +231,7 @@ const runStream = async (
 
 const startStream = (
   ctx: PluginContext,
+  scanner: ChannelScanner,
   { channelId, sourceUrl, title, logoUrl, videoBitrate }: TStartOptions,
 ): Promise<void> => {
   const existing = getExistingStreamState(channelId);
@@ -200,7 +257,15 @@ const startStream = (
   // the panel needs its stop button now, not when the warmup finishes
   publishStreamState(channelId);
 
-  return runStream(ctx, router, state, channelId, sourceUrl, videoBitrate);
+  return runStream(
+    ctx,
+    scanner,
+    router,
+    state,
+    channelId,
+    sourceUrl,
+    videoBitrate,
+  );
 };
 
 export { startStream };

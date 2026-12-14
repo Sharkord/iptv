@@ -9,6 +9,8 @@ import { killFFmpeg, type TStreamProcess } from "./ffmpeg";
 
 type TStreamState = {
   process: TStreamProcess | null;
+  tracks?: StreamSnapshot["tracks"];
+  detachRouter?: () => void;
   streamActive: boolean;
   streamStarting: boolean;
   channelName: string | null;
@@ -77,6 +79,7 @@ const getStreamSnapshot = (channelId: number | undefined): StreamSnapshot => {
   if (!state) return IDLE_SNAPSHOT;
 
   return {
+    tracks: state.tracks,
     streamActive: state.streamActive,
     streamStarting: state.streamStarting,
     channelName: state.channelName,
@@ -93,6 +96,7 @@ const cleanupChannel = (channelId: number, error?: string): boolean => {
   state.isCleaning = true;
 
   try {
+    state.detachRouter?.();
     killFFmpeg(state.process);
 
     state.process = null;

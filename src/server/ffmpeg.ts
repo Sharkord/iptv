@@ -1,26 +1,13 @@
 import { spawn } from "node:child_process";
 import { Readable, type Writable } from "node:stream";
 import { getFfmpegBinaryPath } from "./paths";
+import type { TrackPlan } from "./codecs";
 import { readLines } from "./utils";
 
-/**
- * The encoder level and the level the producer advertises in its SDP are one
- * decision, so they live together. 1080p25 is 8160 macroblocks at 204000
- * MB/s, far past level 3.1's 3600 and 108000: x264 warns and emits a stream
- * that violates the level the browser negotiated its decoder for. 4.0 covers
- * it (8192 MBs, 245760 MB/s).
- */
+// Level 4.0 covers 1080p25 and matches the fallback SDP in codecs.ts.
 const H264_LEVEL = "4.0";
-const H264_PROFILE_LEVEL_ID = "42e028";
 
-/**
- * How far the transcoder may run ahead of realtime. Providers deliver faster
- * than realtime whenever they can, and what piles up here is what carries
- * playback through their stalls.
- *
- * ponytail: a byte cap, about 45s at the default bitrate. Make it track the
- * configured bitrate if someone runs this at much higher rates.
- */
+// Bound the amount of data FFmpeg can bank ahead of the RTP sender.
 const MAX_BUFFERED_BYTES = 16 * 1024 * 1024;
 
 type TLogger = {
@@ -37,6 +24,8 @@ type TSpawnOptions = {
   rtpHost: string;
   videoRtpPort: number;
   audioRtpPort: number;
+  videoRtcpPort: number;
+  audioRtcpPort: number;
   packetSize: number;
   /** the server's uplink decides this, so it is an admin setting */
   videoBitrate: string;
@@ -87,55 +76,28 @@ const scaleBitrate = (bitrate: string, factor: number): string => {
   return `${Math.round(Number(match[1]) * factor)}${match[2] ?? ""}`;
 };
 
-const rtpUrl = (host: string, port: number, packetSize: number): string =>
-  `rtp://${host}:${port}?pkt_size=${packetSize}`;
+const rtpUrl = (
+  host: string,
+  port: number,
+  rtcpPort: number,
+  packetSize: number,
+): string =>
+  `rtp://${host}:${port}?pkt_size=${packetSize}&rtcpport=${rtcpPort}`;
 
 // progress stats are rewritten several times a second and only pollute the
 // plugin log, which every line of is a write
 const QUIET = ["-hide_banner", "-nostats", "-loglevel", "level+warning"];
 
-/**
- * Stage one: source to an MPEG-TS that is ordered by timestamp.
- *
- * Provider streams are not. Measured on one: audio sat on average 225ms
- * behind the video of the same moment in the byte stream, wandering between
- * -540ms and +56ms, and arrived in clumps. Anything that paces by read order,
- * which is what -re does, then sends audio late and in bursts: the viewer gets
- * sound behind the picture, drifting, and chopping as the audio jitter buffer
- * alternates between starving and overflowing. Re-muxing puts every packet in
- * timestamp order before anything is paced.
- *
- * Not paced itself: it runs ahead into the buffer between the two stages.
- */
-const buildTranscodeArgs = (options: TSpawnOptions): string[] => [
-  ...QUIET,
-
-  ...buildHttpInputArgs(options.sourceUrl),
-
-  "-fflags",
-  "+genpts+discardcorrupt",
-  "-err_detect",
-  "ignore_err",
-  "-thread_queue_size",
-  "1024",
-
-  "-i",
-  options.sourceUrl,
-
-  "-max_muxing_queue_size",
-  "1024",
-
-  // video: H264 baseline, which every receiver can decode
-  "-map",
-  "0:v:0",
+const encodeVideo = (bitrate: string) => [
   // send_frame, auto parity, and only for frames actually flagged interlaced:
   // a progressive channel then skips deinterlacing altogether
   "-vf",
   "yadif=0:-1:1",
   "-c:v",
   "libx264",
+  // Reduce CPU pressure when the provider supplies a burst of frames.
   "-preset",
-  "veryfast",
+  "superfast",
   "-tune",
   "zerolatency",
   "-profile:v",
@@ -145,13 +107,13 @@ const buildTranscodeArgs = (options: TSpawnOptions): string[] => [
   "-pix_fmt",
   "yuv420p",
   "-b:v",
-  options.videoBitrate,
+  bitrate,
   // maxrate at the target rather than above it: a VBV allowed to spike is a
   // ripple on any connection that cannot absorb the spike
   "-maxrate",
-  options.videoBitrate,
+  bitrate,
   "-bufsize",
-  scaleBitrate(options.videoBitrate, 2),
+  scaleBitrate(bitrate, 2),
   "-r",
   "25",
   // a keyframe every two seconds, so a viewer joining mid-stream can decode.
@@ -162,10 +124,9 @@ const buildTranscodeArgs = (options: TSpawnOptions): string[] => [
   "50",
   "-sc_threshold",
   "0",
+];
 
-  // audio: opus at the rate mediasoup expects
-  "-map",
-  "0:a:0",
+const encodeAudio = [
   // when the provider drops and reconnects, the video repeats frames across
   // the hole but audio would just stop sending, and the player conceals the
   // silence as chop. Filling the hole keeps audio packets flowing
@@ -181,6 +142,49 @@ const buildTranscodeArgs = (options: TSpawnOptions): string[] => [
   "128k",
   "-application",
   "audio",
+];
+
+/**
+ * Stage one: source to an MPEG-TS that is ordered by timestamp.
+ *
+ * Provider streams are not. Measured on one: audio sat on average 225ms
+ * behind the video of the same moment in the byte stream, wandering between
+ * -540ms and +56ms, and arrived in clumps. Anything that paces by read order,
+ * which is what -re does, then sends audio late and in bursts: the viewer gets
+ * sound behind the picture, drifting, and chopping as the audio jitter buffer
+ * alternates between starving and overflowing. Re-muxing puts every packet in
+ * timestamp order before anything is paced.
+ *
+ * Not paced itself: it runs ahead into the buffer between the two stages.
+ */
+export const buildTranscodeArgs = (
+  options: Pick<TSpawnOptions, "sourceUrl" | "videoBitrate">,
+  plan: TrackPlan,
+): string[] => [
+  ...QUIET,
+
+  ...buildHttpInputArgs(options.sourceUrl),
+
+  "-fflags",
+  "+genpts+discardcorrupt",
+  "-err_detect",
+  "ignore_err",
+
+  "-i",
+  options.sourceUrl,
+
+  "-max_muxing_queue_size",
+  "1024",
+
+  "-map",
+  "0:v:0",
+  // Repeat SPS/PPS at keyframes so late viewers can initialize their decoder.
+  ...(plan.copyVideo
+    ? ["-c:v", "copy", "-bsf:v", "h264_mp4toannexb,dump_extra=freq=keyframe"]
+    : encodeVideo(options.videoBitrate)),
+  "-map",
+  "0:a:0",
+  ...(plan.copyAudio ? ["-c:a", "copy"] : encodeAudio),
 
   // the TS muxer otherwise holds audio back to fill larger PES packets, which
   // reintroduces exactly the late, clumped audio this stage exists to remove
@@ -199,7 +203,9 @@ const buildTranscodeArgs = (options: TSpawnOptions): string[] => [
  * Stage two: paces the ordered stream to realtime and splits it into the two
  * RTP streams mediasoup ingests. Nothing is re-encoded here.
  */
-const buildRtpArgs = (options: TSpawnOptions): string[] => [
+export const buildRtpArgs = (
+  options: Omit<TSpawnOptions, keyof TLogger | "sourceUrl" | "videoBitrate">,
+): string[] => [
   ...QUIET,
 
   // pace by the timestamps stage one put in order
@@ -220,25 +226,39 @@ const buildRtpArgs = (options: TSpawnOptions): string[] => [
   "0:v:0",
   "-c:v",
   "copy",
+  "-cname",
+  "iptv",
   "-payload_type",
   String(options.videoPayloadType),
   "-ssrc",
   String(options.videoSsrc),
   "-f",
   "rtp",
-  rtpUrl(options.rtpHost, options.videoRtpPort, options.packetSize),
+  rtpUrl(
+    options.rtpHost,
+    options.videoRtpPort,
+    options.videoRtcpPort,
+    options.packetSize,
+  ),
 
   "-map",
   "0:a:0",
   "-c:a",
   "copy",
+  "-cname",
+  "iptv",
   "-payload_type",
   String(options.audioPayloadType),
   "-ssrc",
   String(options.audioSsrc),
   "-f",
   "rtp",
-  rtpUrl(options.rtpHost, options.audioRtpPort, options.packetSize),
+  rtpUrl(
+    options.rtpHost,
+    options.audioRtpPort,
+    options.audioRtcpPort,
+    options.packetSize,
+  ),
 ];
 
 /**
@@ -340,7 +360,10 @@ const logStderr = (
   label: string,
   options: TLogger,
 ): void => {
-  readLines(stream, (line) => {
+  readLines(stream, (raw) => {
+    // FFmpeg can repeat the provider URL when playback retries a failed probe.
+    const line = raw.replace(/[a-z][a-z0-9+.-]*:\/\/[^\s]+/gi, "[URL]");
+
     if (/\[(error|fatal|panic)\]/.test(line)) {
       options.error(label, line);
 
@@ -357,12 +380,15 @@ const kill = (process: { kill: () => unknown }): void => {
   } catch {}
 };
 
-const spawnFFmpeg = (options: TSpawnOptions): TStreamProcess => {
+const spawnFFmpeg = (
+  options: TSpawnOptions,
+  plan: TrackPlan,
+): TStreamProcess => {
   const binaryPath = getFfmpegBinaryPath();
-  const transcodeArgs = buildTranscodeArgs(options);
+  const transcodeArgs = buildTranscodeArgs(options, plan);
   const rtpArgs = buildRtpArgs(options);
 
-  options.debug("Starting FFmpeg transcode:", binaryPath, ...transcodeArgs);
+  options.debug("IPTV track selection", plan);
   options.debug("Starting FFmpeg RTP:", binaryPath, ...rtpArgs);
 
   const transcode = Bun.spawn({
@@ -410,5 +436,5 @@ const killFFmpeg = (process: TStreamProcess | null): void => {
   process?.kill();
 };
 
-export { H264_PROFILE_LEVEL_ID, killFFmpeg, spawnFFmpeg };
+export { killFFmpeg, spawnFFmpeg };
 export type { TStreamProcess };

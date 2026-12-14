@@ -5,8 +5,14 @@ import {
   useStoreSelector,
   type TPluginStoreState,
 } from "@sharkord/plugin-sdk/client";
-import { useCallback, useEffect, useState } from "react";
-import type { IptvChannel, StreamSnapshot, TSharkord } from "../contract";
+import { useCallback, useEffect, useRef, useState } from "react";
+import type {
+  ScanCommand,
+  ScanStatus,
+  IptvChannel,
+  StreamSnapshot,
+  TSharkord,
+} from "../contract";
 
 const callAction = createCallAction<TSharkord>();
 
@@ -22,10 +28,11 @@ const getErrorMessage = (error: unknown): string =>
     ? error.message
     : "Something went wrong.";
 
-const useIptv = () => {
+const useIptv = (open: boolean) => {
   const currentVoiceChannelId = useStoreSelector(
     (state: TPluginStoreState) => state.currentVoiceChannelId,
   );
+
   const [channels, setChannels] = useState<IptvChannel[]>([]);
   const [listError, setListError] = useState("");
   const [isLoading, setIsLoading] = useState(true);
@@ -36,44 +43,98 @@ const useIptv = () => {
   // UX only: every one of these is checked again server side on the call itself
   const canBrowse = useCanUseAction<TSharkord>("getChannels");
   const canPlay = useCanUseAction<TSharkord>("playChannel");
+  const canScan = useCanUseAction<TSharkord>("scanChannels");
   const canStop = useCanUseAction<TSharkord>("stopStream");
 
-  // the server pushes on every change, so nothing here polls
-  usePush<TSharkord>(({ channelId, stream: pushed, error: pushedError }) => {
-    if (channelId !== currentVoiceChannelId) return;
+  const [scan, setScan] = useState<ScanStatus>();
+  const [scanBusy, setScanBusy] = useState(false);
 
-    setStream(pushed);
+  const cursor = useRef<string | undefined>(undefined);
+  const request = useRef(0);
 
-    // a start that failed after the action already answered
-    if (pushedError) setError(pushedError);
-  });
+  const loadChannels = useCallback(
+    async (refresh = false, background = false) => {
+      const id = ++request.current;
 
-  const loadChannels = useCallback(async (refresh = false) => {
-    setIsLoading(true);
+      if (!background) setIsLoading(true);
+
+      try {
+        const response = await callAction("getChannels", {
+          refresh,
+          cursor: background ? cursor.current : undefined,
+        });
+
+        if (request.current !== id) return;
+
+        cursor.current = response.cursor;
+
+        if (!response.incremental) {
+          setChannels(response.channels);
+        } else if (response.channels.length) {
+          setChannels((current) => {
+            const next = current.slice();
+
+            for (const channel of response.channels) {
+              next[channel.id] = channel;
+            }
+
+            return next;
+          });
+        }
+
+        setScan(response.scan);
+        setListError(response.error ?? "");
+      } catch (err) {
+        if (request.current === id) setListError(getErrorMessage(err));
+      } finally {
+        if (request.current === id) setIsLoading(false);
+      }
+    },
+    [],
+  );
+
+  const controlScan = async (command: ScanCommand) => {
+    setScanBusy(true);
+    setError("");
 
     try {
-      const response = await callAction("getChannels", { refresh });
-
-      setChannels(response.channels);
-      setListError(response.error ?? "");
+      setScan(await callAction("scanChannels", { command }));
     } catch (err) {
-      setListError(getErrorMessage(err));
+      setError(getErrorMessage(err));
     } finally {
-      setIsLoading(false);
+      setScanBusy(false);
     }
-  }, []);
+  };
 
-  useEffect(() => {
-    // the panel is hidden outside a voice channel, and the whole playlist is a
-    // big payload to hand someone who cannot see it
-    if (!canBrowse || !currentVoiceChannelId) {
-      setIsLoading(false);
+  usePush<TSharkord>((message) => {
+    if ("scanChanged" in message) {
+      if (open && canBrowse && currentVoiceChannelId) {
+        void loadChannels(false, true);
+      }
 
       return;
     }
 
-    loadChannels();
-  }, [canBrowse, currentVoiceChannelId, loadChannels]);
+    if (message.channelId !== currentVoiceChannelId) return;
+
+    setStream(message.stream);
+
+    if (message.error) setError(message.error);
+  });
+
+  useEffect(() => {
+    if (!open || !canBrowse || !currentVoiceChannelId) {
+      setIsLoading(false);
+      return;
+    }
+
+    cursor.current = undefined;
+    void loadChannels();
+
+    return () => {
+      request.current++;
+    };
+  }, [open, canBrowse, currentVoiceChannelId, loadChannels]);
 
   useEffect(() => {
     setError("");
@@ -122,14 +183,15 @@ const useIptv = () => {
     [run],
   );
 
-  const stop = useCallback(
-    () => run(() => callAction("stopStream")),
-    [run],
-  );
+  const stop = useCallback(() => run(() => callAction("stopStream")), [run]);
 
   const refresh = useCallback(() => loadChannels(true), [loadChannels]);
 
   return {
+    scan,
+    scanBusy,
+    canScan,
+    controlScan,
     canBrowse,
     canPlay,
     canStop,
