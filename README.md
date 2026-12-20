@@ -28,7 +28,7 @@ The plugin copies compatible progressive H.264 with a router-supported profile a
 
 ## Channel browser
 
-Admins get a TV button in the top bar. It opens a searchable grid of every channel in the playlist, with the logo each entry declares, and clicking one streams it into the voice channel you are currently in. The grid is gated behind `MANAGE_PLUGINS`; server owners can narrow that further per role.
+Admins get a TV button in the top bar. It opens a searchable grid of every channel in the playlist, with the logo each entry declares, and clicking one streams it into the voice channel you are currently in. The button and grid need the plugin's **Use the channel browser** permission, which only owners have by default. Grant it to roles under Server Settings → Plugins → Permissions.
 
 ### Optional channel scan
 
@@ -40,16 +40,17 @@ The plugin saves each result in SQLite under its data directory, keyed by a SHA-
 
 ## Commands
 
-- `/iptv_play <channel_name>`: Finds the closest matching channel in the playlist and starts streaming it. Needs `JOIN_VOICE_CHANNELS`.
+- `/iptv_play <channel_name>`: Finds the closest matching channel in the playlist and starts streaming it. Needs `JOIN_VOICE_CHANNELS` and the plugin's **Play channels from chat** permission (everyone by default).
 - `/iptv_play_direct <stream_url> [stream_name]`: Streams a direct media URL (not a playlist). Needs `MANAGE_PLUGINS`, because it makes the server fetch an arbitrary URL.
-- `/iptv_stop`: Stops the stream in your voice channel. Needs `JOIN_VOICE_CHANNELS`.
+- `/iptv_stop`: Stops the stream in your voice channel. Same permissions as `/iptv_play`.
 - `/iptv_clean`: Stops every IPTV stream on the server. Needs `MANAGE_PLUGINS`.
 
 ## Development
 
 ```bash
-bun install
-bun run build        # set SHARKORD_PLUGINS_PATH in .env to deploy on every build
+bun run setup        # clones the Sharkord SDK and plugin builder into .repos
+bun dev              # rebuilds on save and installs into SHARKORD_PLUGINS_PATH (.env)
+bun run build        # release build
 bun run test
 bun run check-types
 ```

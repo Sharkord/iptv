@@ -87,11 +87,12 @@ const downloadFile = async (
   url: string,
   outputPath: string,
   logger: TDownloadLogger,
+  signal: AbortSignal,
 ): Promise<void> => {
   await ensureDir(path.dirname(outputPath), logger);
   logger.log(`Starting download from ${url} to ${outputPath}`);
 
-  const res = await fetch(url);
+  const res = await fetch(url, { signal });
 
   if (!res.ok) {
     throw new Error(`Failed to download file: ${res.status} ${res.statusText}`);
@@ -206,7 +207,10 @@ const getDownloadUrl = (arch: string, binary: "ffmpeg"): string => {
   return url;
 };
 
-const downloadFFmpeg = async (logger: TDownloadLogger) => {
+const downloadFFmpeg = async (
+  logger: TDownloadLogger,
+  signal: AbortSignal,
+) => {
   const arch = getPlatformArch();
   const url = getDownloadUrl(arch, "ffmpeg");
   const binaryName = getFfmpegBinaryName();
@@ -224,7 +228,7 @@ const downloadFFmpeg = async (logger: TDownloadLogger) => {
 
   await fs.rm(extractPath, { recursive: true, force: true });
 
-  await downloadFile(url, archivePath, logger);
+  await downloadFile(url, archivePath, logger, signal);
 
   await extractArchive(archivePath, extractPath, logger);
 
@@ -256,7 +260,10 @@ const probeHashes: Record<string, string> = {
     "PhOZMBuj+Wb3OdSyfatBN8iObu0/q7yCzD4DUOa0TOUEedGBH9HTfRjIErBVYs/yuwHrCJVnJ0JgMG48vrvimw==",
 };
 
-const downloadFFprobe = async (logger: TDownloadLogger) => {
+const downloadFFprobe = async (
+  logger: TDownloadLogger,
+  signal: AbortSignal,
+) => {
   const arch = `${process.platform}-${process.arch}`;
   const hash = probeHashes[arch];
 
@@ -270,7 +277,7 @@ const downloadFFprobe = async (logger: TDownloadLogger) => {
   const dir = path.join(getDownloadDir(), "ffprobe");
 
   await ensureBinaryTargetPath(target, logger);
-  await downloadFile(url, archive, logger);
+  await downloadFile(url, archive, logger, signal);
 
   const digest = new Bun.CryptoHasher("sha512")
     .update(await Bun.file(archive).bytes())
@@ -288,8 +295,9 @@ const downloadFFprobe = async (logger: TDownloadLogger) => {
 
 const ensureBinary = async (
   binaryPath: string,
-  download: (logger: TDownloadLogger) => Promise<void>,
+  download: (logger: TDownloadLogger, signal: AbortSignal) => Promise<void>,
   logger: TDownloadLogger,
+  signal: AbortSignal,
 ): Promise<void> => {
   if (await pathExists(binaryPath)) {
     const stats = await fs.stat(binaryPath);
@@ -301,7 +309,7 @@ const ensureBinary = async (
   }
 
   logger.log(`Binary missing at ${binaryPath}, starting download`);
-  await download(logger);
+  await download(logger, signal);
 };
 
 const areRequiredBinariesPresent = async (): Promise<boolean> => {
@@ -311,11 +319,14 @@ const areRequiredBinariesPresent = async (): Promise<boolean> => {
   );
 };
 
-const ensureRequiredBinaries = async (logger: TDownloadLogger) => {
+const ensureRequiredBinaries = async (
+  logger: TDownloadLogger,
+  signal: AbortSignal,
+) => {
   logger.log("Ensuring required binaries are available");
 
-  await ensureBinary(getFfmpegBinaryPath(), downloadFFmpeg, logger);
-  await ensureBinary(getFfprobeBinaryPath(), downloadFFprobe, logger);
+  await ensureBinary(getFfmpegBinaryPath(), downloadFFmpeg, logger, signal);
+  await ensureBinary(getFfprobeBinaryPath(), downloadFFprobe, logger, signal);
 
   try {
     logger.log(`Cleaning temporary download directory ${getDownloadDir()}`);

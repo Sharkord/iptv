@@ -1,6 +1,5 @@
 import {
   Permission,
-  PluginSlot,
   type PluginContext,
   type UnloadPluginContext,
 } from "@sharkord/plugin-sdk";
@@ -9,7 +8,7 @@ import { ChannelScanner, describe } from "./scanner";
 import { prepareCertificates } from "./certificates";
 import { routerProfiles } from "./codecs";
 import type { PlaylistItem } from "iptv-playlist-parser";
-import type { TSharkord } from "../contract";
+import type { ScanCommand, TSharkord } from "../contract";
 import { assertBinariesReady, startBinaryBootstrap } from "./binaries";
 import {
   findClosestChannel,
@@ -34,6 +33,15 @@ import { getErrorMessage } from "./utils";
 type TIptvContext = PluginContext<TSharkord>;
 
 const PLAYLIST_SETTING = "playlistUrl";
+const BROWSE_PERMISSION = "browse";
+const PLAY_PERMISSION = "play";
+const SCAN_COMMANDS: ScanCommand[] = [
+  "start",
+  "rescan",
+  "pause",
+  "resume",
+  "cancel",
+];
 
 const requireText = (value: unknown, message: string): string => {
   const text = typeof value === "string" ? value.trim() : "";
@@ -68,11 +76,28 @@ const onLoad = async (ctx: TIptvContext) => {
   setDataDir(ctx.dataPath);
   await prepareCertificates(ctx.dataPath);
 
-  startBinaryBootstrap(ctx.logger);
+  startBinaryBootstrap(ctx.logger, ctx.signal);
 
   ctx.logger.log("IPTV plugin loaded");
 
-  ctx.ui.enable({ [PluginSlot.TOPBAR_RIGHT]: Permission.MANAGE_PLUGINS });
+  ctx.permissions.register([
+    {
+      key: BROWSE_PERMISSION,
+      name: "Use the channel browser",
+      description:
+        "Open the TV button, list and scan the playlist, and play or stop channels from it.",
+      defaultAccess: "owner",
+    },
+    {
+      key: PLAY_PERMISSION,
+      name: "Play channels from chat",
+      description: "Run /iptv_play and /iptv_stop in your own voice channel.",
+      defaultAccess: "everyone",
+    },
+  ]);
+
+  // the TV button hides itself from users without the browse permission
+  ctx.ui.enable();
 
   const settings = await ctx.settings.register([
     {
@@ -126,7 +151,9 @@ const onLoad = async (ctx: TIptvContext) => {
         }
       }
 
-      ctx.push.toAll({ scanChanged: true });
+      ctx.push
+        .toPermission(BROWSE_PERMISSION, { scanChanged: true })
+        .catch((error) => ctx.logger.error("IPTV scan push failed", error));
     },
     (error) => ctx.logger.error("IPTV scan error", error),
   );
@@ -136,7 +163,8 @@ const onLoad = async (ctx: TIptvContext) => {
   setStreamNotifier((channelId, error) => {
     scanner.setPlaying(streamStates.size > 0);
 
-    ctx.push.toAll({
+    // the client only shows the voice channel it is in
+    ctx.push.toVoiceChannel(channelId, {
       channelId,
       stream: getStreamSnapshot(channelId),
       error: error ?? null,
@@ -190,7 +218,20 @@ const onLoad = async (ctx: TIptvContext) => {
   ctx.actions.register({
     name: "getChannels",
     description: "Lists the channels in the configured playlist",
-    requires: Permission.MANAGE_PLUGINS,
+    requiresPermission: BROWSE_PERMISSION,
+    validate: (payload) => {
+      const { refresh, cursor } = (payload ?? {}) as Record<string, unknown>;
+
+      if (refresh !== undefined && typeof refresh !== "boolean") {
+        throw new Error("refresh must be a boolean");
+      }
+
+      if (cursor !== undefined && typeof cursor !== "string") {
+        throw new Error("cursor must be a string");
+      }
+
+      return { refresh, cursor };
+    },
     executes: async (invoker, payload) => {
       try {
         const items = await loadPlaylist(getPlaylistUrl(), {
@@ -267,7 +308,16 @@ const onLoad = async (ctx: TIptvContext) => {
     name: "scanChannels",
     description:
       "Start, pause, resume or cancel the optional IPTV compatibility scan",
-    requires: Permission.MANAGE_PLUGINS,
+    requiresPermission: BROWSE_PERMISSION,
+    validate: (payload) => {
+      const command = (payload as { command?: unknown } | null)?.command;
+
+      if (!SCAN_COMMANDS.includes(command as ScanCommand)) {
+        throw new Error(`Unknown scan command: ${String(command)}`);
+      }
+
+      return { command: command as ScanCommand };
+    },
     executes: async (_invoker, { command }) => {
       if (command === "start" || command === "rescan") {
         await assertBinariesReady();
@@ -287,7 +337,7 @@ const onLoad = async (ctx: TIptvContext) => {
   ctx.actions.register({
     name: "getStreamState",
     description: "Reads what is streaming in the caller's voice channel",
-    requires: Permission.MANAGE_PLUGINS,
+    requiresPermission: BROWSE_PERMISSION,
     executes: async (invoker) =>
       getStreamSnapshot(invoker.currentVoiceChannelId),
   });
@@ -295,7 +345,16 @@ const onLoad = async (ctx: TIptvContext) => {
   ctx.actions.register({
     name: "playChannel",
     description: "Streams a playlist channel into the caller's voice channel",
-    requires: Permission.MANAGE_PLUGINS,
+    requiresPermission: BROWSE_PERMISSION,
+    validate: (payload) => {
+      const id = (payload as { id?: unknown } | null)?.id;
+
+      if (!Number.isSafeInteger(id) || (id as number) < 0) {
+        throw new Error("id must be a non-negative integer");
+      }
+
+      return { id: id as number };
+    },
     executes: async (invoker, payload) => {
       await assertBinariesReady();
 
@@ -321,7 +380,7 @@ const onLoad = async (ctx: TIptvContext) => {
   ctx.actions.register({
     name: "stopStream",
     description: "Stops the stream in the caller's voice channel",
-    requires: Permission.MANAGE_PLUGINS,
+    requiresPermission: BROWSE_PERMISSION,
     executes: async (invoker) => {
       const voiceChannelId = requireVoiceChannelId(
         invoker.currentVoiceChannelId,
@@ -337,7 +396,8 @@ const onLoad = async (ctx: TIptvContext) => {
   ctx.commands.register({
     name: "iptv_play",
     description: "Play a channel from the playlist by name",
-    requires: Permission.JOIN_VOICE_CHANNELS,
+    requiresPermission: PLAY_PERMISSION,
+    requiresNativePermission: Permission.JOIN_VOICE_CHANNELS,
     args: [
       {
         name: "channelName",
@@ -373,7 +433,8 @@ const onLoad = async (ctx: TIptvContext) => {
   ctx.commands.register({
     name: "iptv_play_direct",
     description: "Play an IPTV stream straight from a media URL",
-    requires: Permission.MANAGE_PLUGINS,
+    // makes the server fetch any URL, so it stays admin-only
+    requiresNativePermission: Permission.MANAGE_PLUGINS,
     args: [
       {
         name: "sourceUrl",
@@ -409,7 +470,8 @@ const onLoad = async (ctx: TIptvContext) => {
   ctx.commands.register({
     name: "iptv_stop",
     description: "Stop the stream in your voice channel",
-    requires: Permission.JOIN_VOICE_CHANNELS,
+    requiresPermission: PLAY_PERMISSION,
+    requiresNativePermission: Permission.JOIN_VOICE_CHANNELS,
     executes: async (invoker) => {
       const voiceChannelId = requireVoiceChannelId(
         invoker.currentVoiceChannelId,
@@ -429,7 +491,7 @@ const onLoad = async (ctx: TIptvContext) => {
   ctx.commands.register({
     name: "iptv_clean",
     description: "Stop every IPTV stream on the server",
-    requires: Permission.MANAGE_PLUGINS,
+    requiresNativePermission: Permission.MANAGE_PLUGINS,
     executes: async () => {
       cleanupAll();
 

@@ -12,6 +12,8 @@ const cache: PlaylistCache = { url: "", items: [], fuse: null };
 
 // a second caller while the first is still fetching gets the same request
 let inFlight: Promise<PlaylistItem[]> | null = null;
+// aborted by invalidatePlaylist, which runs on unload and on a URL change
+let controller = new AbortController();
 
 const createPlaylistFuse = (items: PlaylistItem[]) =>
   new Fuse(items, {
@@ -45,19 +47,30 @@ const assertPlaylistUrl = (value: string): string => {
 };
 
 const fetchPlaylist = async (url: string): Promise<string> => {
-  // some providers answer a bare fetch with a redirect to an error page
-  const response = await fetch(url, {
-    headers: { "user-agent": "Mozilla/5.0" },
-    redirect: "follow",
-  });
+  const { signal } = controller;
 
-  if (!response.ok) {
-    throw new Error(
-      `Playlist request failed: ${response.status} ${response.statusText}`,
-    );
+  try {
+    // some providers answer a bare fetch with a redirect to an error page
+    const response = await fetch(url, {
+      headers: { "user-agent": "Mozilla/5.0" },
+      redirect: "follow",
+      signal,
+    });
+
+    if (!response.ok) {
+      throw new Error(
+        `Playlist request failed: ${response.status} ${response.statusText}`,
+      );
+    }
+
+    return await response.text();
+  } catch (error) {
+    if (signal.aborted) {
+      throw new Error("The playlist changed. Refresh to try again.");
+    }
+
+    throw error;
   }
-
-  return response.text();
 };
 
 const loadPlaylist = async (
@@ -98,6 +111,8 @@ const loadPlaylist = async (
 };
 
 const invalidatePlaylist = (): void => {
+  controller.abort();
+  controller = new AbortController();
   inFlight = null;
   cache.url = "";
   cache.items = [];

@@ -3,6 +3,7 @@ import {
   useCanUseAction,
   usePush,
   useStoreSelector,
+  useToast,
   type TPluginStoreState,
 } from "@sharkord/plugin-sdk/client";
 import { useCallback, useEffect, useRef, useState } from "react";
@@ -45,6 +46,8 @@ const useIptv = (open: boolean) => {
   const canPlay = useCanUseAction<TSharkord>("playChannel");
   const canScan = useCanUseAction<TSharkord>("scanChannels");
   const canStop = useCanUseAction<TSharkord>("stopStream");
+
+  const toast = useToast();
 
   const [scan, setScan] = useState<ScanStatus>();
   const [scanBusy, setScanBusy] = useState(false);
@@ -119,7 +122,14 @@ const useIptv = (open: boolean) => {
 
     setStream(message.stream);
 
-    if (message.error) setError(message.error);
+    if (!message.error) return;
+
+    setError(message.error);
+
+    // a closed popover would hide it, e.g. after /iptv_play or a dead encoder
+    if (!open) {
+      toast.error(message.error, { id: `iptv-${message.channelId}` });
+    }
   });
 
   useEffect(() => {

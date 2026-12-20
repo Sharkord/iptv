@@ -408,7 +408,7 @@ const ChannelBrowserPopover = memo(() => {
 
   // every action the panel offers is scoped to the caller's own voice channel,
   // so outside one there is nothing for the trigger to open
-  if (controller.isDisconnected) return null;
+  if (controller.isDisconnected || !controller.canBrowse) return null;
 
   return (
     <Popover open={open} onOpenChange={setOpen}>

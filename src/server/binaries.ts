@@ -7,16 +7,22 @@ import {
 let binariesReady = false;
 let binariesInitError: Error | null = null;
 
-const startBinaryBootstrap = (logger: TDownloadLogger): void => {
+const startBinaryBootstrap = (
+  logger: TDownloadLogger,
+  signal: AbortSignal,
+): void => {
   binariesReady = false;
   binariesInitError = null;
 
-  ensureRequiredBinaries(logger)
+  ensureRequiredBinaries(logger, signal)
     .then(() => {
       binariesReady = true;
       logger.log("Required binaries are ready");
     })
     .catch((err: unknown) => {
+      // the plugin unloaded mid-download; the next load starts over
+      if (signal.aborted) return;
+
       binariesInitError = err instanceof Error ? err : new Error(String(err));
       logger.error("Failed to prepare required binaries", err);
     });

@@ -1,13 +1,15 @@
 {
   "name": "iptv",
-  "version": "0.0.4",
+  "version": "0.0.5",
   "module": "src/server/index.ts",
   "type": "module",
   "scripts": {
-    "build": "bun build.ts",
+    "dev": "sharkord-plugin dev",
+    "build": "sharkord-plugin build",
     "test": "bun test",
     "check-types": "tsc --noEmit",
-    "publish": "bun publish.ts"
+    "publish": "sharkord-plugin publish",
+    "setup": "bun scripts/setup.ts"
   },
   "devDependencies": {
     "@types/bun": "latest",
